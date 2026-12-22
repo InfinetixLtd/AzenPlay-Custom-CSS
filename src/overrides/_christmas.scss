@@ -22,6 +22,13 @@
 //               layers move more than far ones (parallax). Browsers without
 //               scroll-driven animations just keep the snow fixed.
 //
+// Shapes: a random mix of soft round dots and six-armed snowflake crystals.
+// The dots are radial gradients; the crystals are drawn in one inline SVG per
+// layer (three crystal designs, each flake at its own size, tilt and
+// opacity), sized to the same tile so it falls, sways and repeats with the
+// dots. Nearer layers carry a larger share of crystals; far ones are mostly
+// dots, as real snow reads at a distance.
+//
 // Randomness: each layer uses a different odd-sized, non-square tile and a
 // jittered grid (one flake per cell at a random spot), so the repeat isn't
 // obvious and there are no clumps or empty bands. Layers fall at different
@@ -40,6 +47,7 @@
 @use 'sass:math';
 @use 'sass:list';
 @use 'sass:map';
+@use 'sass:string';
 
 $snow-enabled: true;
 $snow-z: 999;
@@ -66,12 +74,70 @@ $snow-halo-alpha: 0.22;
   @return math.div(math.round($n * $f), $f);
 }
 
+// ---- Snowflake crystals (inline SVG) ---------------------------------------
+
+// One arm of each crystal design, in a 24 × 24 box centred on 12,12 and
+// pointing up. Each design is the arm repeated six times, 60° apart.
+$snow-arms: (
+  // Fern: long arm with two pairs of V-shaped branches.
+  'M12 12V2M12 5.2L9.6 3.2M12 5.2L14.4 3.2M12 8.6L8.9 6.3M12 8.6L15.1 6.3',
+  // Stellar: forked tip plus one short pair of side branches.
+  'M12 12V2.4M12 4.8L10 2.6M12 4.8L14 2.6M12 8.8L10.3 7.6M12 8.8L13.7 7.6',
+  // Plate: straight arm with two cross-bars and a small hex core.
+  'M12 12V2M10.2 4.4H13.8M10.6 7.6H13.4M12 9.6L14.08 10.8',
+);
+
+@function snow-str-replace($s, $find, $with) {
+  $i: string.index($s, $find);
+  @if not $i { @return $s; }
+  @return string.slice($s, 1, $i - 1) + $with +
+    snow-str-replace(string.slice($s, $i + string.length($find)), $find, $with);
+}
+
+// Percent-encode the characters that would break a data: URI in url("…").
+@function snow-svg-uri($svg) {
+  $svg: snow-str-replace($svg, '%', '%25');
+  $svg: snow-str-replace($svg, '<', '%3C');
+  $svg: snow-str-replace($svg, '>', '%3E');
+  $svg: snow-str-replace($svg, '#', '%23');
+  $svg: snow-str-replace($svg, '"', "'");
+  @return url('data:image/svg+xml,#{$svg}');
+}
+
+// $flakes: list of (x, y, size, tilt, opacity, design, stroke) — all unitless px.
+@function snow-flakes-svg($w, $h, $flakes) {
+  $defs: '';
+  @for $d from 1 through list.length($snow-arms) {
+    $defs: $defs + "<path id='a#{$d}' d='#{list.nth($snow-arms, $d)}'/><g id='f#{$d}'>";
+    @for $k from 0 to 6 {
+      $defs: $defs + "<use xlink:href='#a#{$d}' transform='rotate(#{$k * 60} 12 12)'/>";
+    }
+    $defs: $defs + '</g>';
+  }
+  $body: '';
+  @each $f in $flakes {
+    $x: list.nth($f, 1);
+    $y: list.nth($f, 2);
+    $s: snow-round(math.div(list.nth($f, 3), 24), 3);
+    $sw: snow-round(math.div(list.nth($f, 7), $s), 2);
+    $body: $body + "<use xlink:href='#f#{list.nth($f, 6)}' opacity='#{list.nth($f, 5)}' stroke-width='#{$sw}' transform='translate(#{$x} #{$y}) rotate(#{list.nth($f, 4)}) scale(#{$s}) translate(-12 -12)'/>";
+  }
+  @return snow-svg-uri(
+    "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='#{snow-strip($w)}' height='#{snow-strip($h)}' viewBox='0 0 #{snow-strip($w)} #{snow-strip($h)}'>" +
+    "<defs>#{$defs}</defs><g fill='none' stroke='#fff' stroke-linecap='round' stroke-linejoin='round'>#{$body}</g></svg>"
+  );
+}
+
 // One tile ($w × $h) of $cols × $rows flakes, one per cell at a random spot.
 // Radius $r-min..$r-max, opacity $a-min..$a-max. $soft is where the solid
 // core ends (0..1 of the radius): lower = more out-of-focus. A random
 // $snow-bright-share of flakes are lifted to full brightness with a halo.
-@function snow-tile($w, $h, $cols, $rows, $r-min, $r-max, $a-min, $a-max, $soft, $salt) {
+// A random $flake-share of cells hold a crystal ($f-min..$f-max px across,
+// lines $stroke px wide) instead of a dot.
+@function snow-tile($w, $h, $cols, $rows, $r-min, $r-max, $a-min, $a-max, $soft, $salt,
+                    $flake-share: 0, $f-min: 10px, $f-max: 14px, $stroke: 1.2px) {
   $layers: ();
+  $flakes: ();
   $cw: math.div(snow-strip($w), $cols);
   $ch: math.div(snow-strip($h), $rows);
   $i: 0;
@@ -82,12 +148,24 @@ $snow-halo-alpha: 0.22;
       $a: $a-min + ($a-max - $a-min) * snow-rand($i, $salt + 1);
       $bright: snow-rand($i, $salt + 4) < $snow-bright-share;
       @if $bright { $a: 1; }
-      // Inset by the halo so no flake or glow is cut at the tile seam.
+      $crystal: snow-rand($i, $salt + 5) < $flake-share;
+      $size: snow-strip($f-min + ($f-max - $f-min) * snow-rand($i, $salt + 6));
+      // Inset by the halo (or half the crystal) so nothing is cut at the seam.
       $pad: snow-strip($r) * $snow-halo-size;
+      @if $crystal { $pad: math.max($pad, $size * 0.5 + 1); }
       $x: math.round($col * $cw + $pad + ($cw - 2 * $pad) * snow-rand($i, $salt + 2)) * 1px;
       $y: math.round($row * $ch + $pad + ($ch - 2 * $pad) * snow-rand($i, $salt + 3)) * 1px;
       $r: snow-round($r, 1);
       $a: snow-round($a, 2);
+      @if $crystal {
+        $flakes: list.append($flakes, (
+          snow-strip($x), snow-strip($y), snow-round($size, 1),
+          math.round(snow-rand($i, $salt + 7) * 60),
+          snow-round(math.max($a, 0.7), 2),
+          math.floor(snow-rand($i, $salt + 8) * list.length($snow-arms)) + 1,
+          snow-strip($stroke)
+        ), comma);
+      } @else {
       $layers: list.append(
         $layers,
         radial-gradient(
@@ -109,7 +187,11 @@ $snow-halo-alpha: 0.22;
           comma
         );
       }
+      }
     }
+  }
+  @if list.length($flakes) > 0 {
+    $layers: list.join(snow-flakes-svg($w, $h, $flakes), $layers, comma);
   }
   @return $layers;
 }
@@ -117,12 +199,12 @@ $snow-halo-alpha: 0.22;
 // Per layer:
 //   sel, tile w, tile h, cols, rows, r-min, r-max, a-min, a-max, soft, salt,
 //   fall (one tile), sway (px), sway period, scroll factor (1 = page speed),
-//   twinkle period
+//   twinkle period, crystal share (0..1), crystal size min/max, crystal line width
 $snow-layers: (
-  'far':   ('#root::before', 557px, 613px, 4, 2, 1.4px, 2.4px, 0.3,  0.75, 0.55, 1,  48s, 10px, 8s,    0.45, 6.1s),
-  'mid':   ('[data-mj="root-layout"]::before', 683px, 709px, 4, 3, 2.3px, 3.6px, 0.4,  0.85, 0.5,  7,  38s, 18px, 10.5s, 0.7,  7.3s),
-  'near':  ('[data-mj="root-layout"]::after', 811px, 757px, 4, 2, 3.4px, 5px,   0.45, 0.9,  0.4,  13, 30s, 26px, 12.5s, 0.9,  8.9s),
-  'front': ('#root::after', 947px, 983px, 2, 2, 5px,   7px,   0.45, 0.85, 0.3,  19, 30s, 34px, 15s,   1.1,  10.7s),
+  'far':   ('#root::before', 557px, 613px, 4, 2, 1.4px, 2.4px, 0.3,  0.75, 0.55, 1,  48s, 10px, 8s,    0.45, 6.1s,  0.15, 9px,  12px, 0.8px),
+  'mid':   ('[data-mj="root-layout"]::before', 683px, 709px, 4, 3, 2.3px, 3.6px, 0.4,  0.85, 0.5,  7,  38s, 18px, 10.5s, 0.7,  7.3s,  0.25, 12px, 16px, 1px),
+  'near':  ('[data-mj="root-layout"]::after', 811px, 757px, 4, 2, 3.4px, 5px,   0.45, 0.9,  0.4,  13, 30s, 26px, 12.5s, 0.9,  8.9s,  0.35, 16px, 22px, 1.2px),
+  'front': ('#root::after', 947px, 983px, 2, 2, 5px,   7px,   0.45, 0.85, 0.3,  19, 30s, 34px, 15s,   1.1,  10.7s, 0.4,  22px, 30px, 1.4px),
 );
 
 // The sway is a rotation about a point this far above the layer; a small
@@ -160,7 +242,9 @@ $snow-scroll-range: 100000px;
         list.nth($cfg, 4), list.nth($cfg, 5),
         list.nth($cfg, 6), list.nth($cfg, 7),
         list.nth($cfg, 8), list.nth($cfg, 9),
-        list.nth($cfg, 10), list.nth($cfg, 11)
+        list.nth($cfg, 10), list.nth($cfg, 11),
+        list.nth($cfg, 17), list.nth($cfg, 18),
+        list.nth($cfg, 19), list.nth($cfg, 20)
       );
       background-size: $w $h;
       background-repeat: repeat;
