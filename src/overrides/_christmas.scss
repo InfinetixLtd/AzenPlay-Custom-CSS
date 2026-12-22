@@ -1,91 +1,44 @@
 // =============================================================================
-// OVERRIDES · CHRISTMAS SNOWFALL (CSS only)
+// OVERRIDES · CHRISTMAS SNOWFALL (CSS only, lightweight)
 // -----------------------------------------------------------------------------
-// Four full-screen snow layers drawn on pseudo-elements, so no markup or JS
-// is needed (far → front):
-//   #root::before · [data-mj=root-layout]::before ·
-//   [data-mj=root-layout]::after · #root::after
+// Built to stay cool on low-end phones and browsers:
+//   phones / tablets  one layer  (#root::before)
+//   desktop           two layers (#root::before + larger flakes on #root::after)
 //
-// Why these hosts: the whole app lives in #root, which is position:relative
-// with z-index:1 — a stacking context. Anything on html/body would sit above
-// the entire app, header included. Drawing inside #root puts the snow in the
-// same stacking context as the header, so z-index can tuck it underneath.
+// Each layer is a still picture (inline SVG tile) that the browser draws once
+// and then only slides, with ONE transform animation covering both the fall
+// and the sideways drift. To keep it cheap, do NOT add back:
+//   - animation inside the SVG (spinning flakes): redraws the layer every frame
+//   - opacity twinkle, sway or scroll-linked animations on the layers
+//   - more layers or taller tiles (wider ones are free): each layer is viewport + one tile tall, and
+//     costs width × height × pixel-ratio² × 4 bytes of graphics memory
 //
-// How each layer moves (three independent motions on three properties, all
-// compositor-friendly):
-//   transform — the fall: a tile of flakes repeated over a box that slides
-//               down exactly one tile height and loops, so there's no jump.
-//   rotate    — the sway: a tiny rotation about a point far above the screen,
-//               which reads as a slow sideways drift (wind).
-//   translate — the scroll: linked to the page scroll (scroll-driven
-//               animation), so flakes move up as you scroll down. Nearer
-//               layers move more than far ones (parallax). Browsers without
-//               scroll-driven animations just keep the snow fixed.
-//
-// Shapes: a random mix of soft round dots and six-armed snowflake crystals.
-// Both are drawn in one inline SVG per layer, the size of the layer's tile
-// (three crystal designs, each flake at its own size, tilt and opacity).
-// Keep the dots in the SVG: the spinning crystals repaint the layer every
-// frame, and dots drawn as CSS radial-gradient()s made that slow enough to
-// drop frames on desktop. Nearer layers carry a larger share of crystals; far ones are mostly
-// dots, as real snow reads at a distance.
-//
-// Spin: each crystal turns on its own while it falls, animated inside the SVG
-// (SMIL, which browsers run in background images). They take turns between
-// three motions, each at a random speed and phase: spinning clockwise,
-// spinning anticlockwise, and tumbling in perspective (flipping edge-on about
-// a random axis, like a coin, with a slow spin on top). Repeats of a tile
-// share the same spin.
-//
-// Randomness: each layer uses a different odd-sized, non-square tile and a
-// jittered grid (one flake per cell at a random spot), so the repeat isn't
-// obvious and there are no clumps or empty bands. Layers fall at different
-// speeds and sway out of phase, so they never move in lockstep.
-//
-// Clicks: the layers have pointer-events: none, so every click and hover
-// goes straight through. They sit at z-index 999 inside #root: above the
-// page content, below the header (1150) and its menus. Pop-ups render
-// outside #root, after it, so they're above the snow too.
+// Why #root: the app lives in #root, a stacking context (z-index: 1). Drawing
+// inside it lets z-index 999 put the snow above the content but below the
+// header (1150). Pop-ups render after #root, so they stay above the snow.
+// pointer-events: none lets every click through.
 //
 // Only dist/azenplay-custom-christmas(.min).css includes this file (via
-// src/main-christmas.scss); the regular build has no snow. Switch the CMS
-// link between the two files to turn the snow on or off.
+// src/main-christmas.scss). Switch the CMS link to turn the snow on or off.
 // =============================================================================
 
 @use 'sass:math';
 @use 'sass:list';
-@use 'sass:map';
 @use 'sass:string';
 
-$snow-enabled: true;
 $snow-z: 999;
 
-// Deterministic pseudo-random 0..1 — same output every build, so rebuilding
-// doesn't reshuffle the flakes or churn the dist diff.
+// Deterministic pseudo-random 0..1, so rebuilding doesn't reshuffle the flakes.
 @function snow-rand($i, $salt) {
   $x: math.sin($i * 12.9898 + $salt * 78.233) * 43758.5453;
   @return $x - math.floor($x);
 }
-
-@function snow-strip($n) {
-  @return math.div($n, 1px);
-}
-
-// Share of flakes that are "bright": full opacity plus a soft glow halo.
-$snow-bright-share: 0.2;
-// Halo radius as a multiple of the flake radius, and its peak opacity.
-$snow-halo-size: 2.6;
-$snow-halo-alpha: 0.22;
 
 @function snow-round($n, $places) {
   $f: math.pow(10, $places);
   @return math.div(math.round($n * $f), $f);
 }
 
-// ---- Snowflake crystals (inline SVG) ---------------------------------------
-
-// One arm of each crystal design, in a 24 × 24 box centred on 12,12 and
-// pointing up. Each design is the arm repeated six times, 60° apart.
 $snow-arms: (
   // Fern: long arm with two pairs of V-shaped branches.
   'M12 12V2M12 5.2L9.6 3.2M12 5.2L14.4 3.2M12 8.6L8.9 6.3M12 8.6L15.1 6.3',
@@ -112,33 +65,12 @@ $snow-arms: (
   @return url('data:image/svg+xml,#{$svg}');
 }
 
-// Seconds per full turn (slowest–fastest is random within the range).
-$snow-spin-min: 7;
-$snow-spin-max: 15;
-$snow-tumble-min: 4.5;
-$snow-tumble-max: 8;
-
-// SMIL rotation about the crystal's centre: one full turn in $dur seconds,
-// starting $phase (0..1) of the way through. $dir: 1 clockwise, -1 anti.
-@function snow-spin($dur, $phase, $dir) {
-  @return "<animateTransform attributeName='transform' type='rotate' from='0' to='#{$dir * 360}' dur='#{snow-round($dur, 1)}s' begin='-#{snow-round($dur * $phase, 1)}s' repeatCount='indefinite'/>";
-}
-
-// SMIL flip: width goes 1 → -1 → 1 on a near-cosine curve, which is what a
-// flat disc turning about an axis looks like.
-@function snow-tumble($dur, $phase) {
-  @return "<animateTransform attributeName='transform' type='scale' values='1 1;-1 1;1 1' calcMode='spline' keyTimes='0;.5;1' keySplines='.364 0 .636 1;.364 0 .636 1' dur='#{snow-round($dur, 1)}s' begin='-#{snow-round($dur * $phase, 1)}s' repeatCount='indefinite'/>";
-}
-
-// $flakes: list of (x, y, size, tilt, opacity, design, stroke, motion, spin
-// speed, spin phase, tumble speed, tumble phase). First three and stroke are
-// unitless px; speeds and phases are random 0..1. motion: 0 clockwise,
-// 1 anticlockwise, 2 tumbling.
-// $dots: list of (x, y, radius, opacity, bright?). $soft: see snow-tile().
-@function snow-svg($w, $h, $flakes, $dots, $soft) {
-  // Dot (d) and halo (h) fills, shared by every dot in the layer.
-  $defs: "<radialGradient id='d'><stop stop-color='#fff'/><stop offset='#{$soft}' stop-color='#fff' stop-opacity='.6'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient>" +
-    "<radialGradient id='h'><stop stop-color='#fff' stop-opacity='#{$snow-halo-alpha}'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient>";
+// One still tile, $w × $h (unitless px), with $cols × $rows flakes: one per
+// cell at a random spot. $crystals (0..1) is the share drawn as six-armed
+// crystals $f-min..$f-max px across; the rest are soft dots of radius
+// $r-min..$r-max.
+@function snow-tile($w, $h, $cols, $rows, $r-min, $r-max, $crystals, $f-min, $f-max, $stroke, $salt) {
+  $defs: "<radialGradient id='d'><stop stop-color='#fff'/><stop offset='.5' stop-color='#fff' stop-opacity='.6'/><stop offset='1' stop-color='#fff' stop-opacity='0'/></radialGradient>";
   @for $d from 1 through list.length($snow-arms) {
     $defs: $defs + "<path id='a#{$d}' d='#{list.nth($snow-arms, $d)}'/><g id='f#{$d}'>";
     @for $k from 0 to 6 {
@@ -146,203 +78,80 @@ $snow-tumble-max: 8;
     }
     $defs: $defs + '</g>';
   }
-  $body: '';
-  @each $f in $flakes {
-    $x: list.nth($f, 1);
-    $y: list.nth($f, 2);
-    $s: snow-round(math.div(list.nth($f, 3), 24), 3);
-    $sw: snow-round(math.div(list.nth($f, 7), $s), 2);
-    $motion: list.nth($f, 8);
-    $speed: list.nth($f, 9);
-    $phase: list.nth($f, 10);
-    $use: "<use xlink:href='#f#{list.nth($f, 6)}' transform='scale(#{$s}) translate(-12 -12)'/>";
-    $spin: $snow-spin-min + ($snow-spin-max - $snow-spin-min) * $speed;
-    $inner: '';
-    @if $motion == 2 {
-      $dir: 1;
-      @if $speed >= 0.5 { $dir: -1; }
-      $tumble: $snow-tumble-min + ($snow-tumble-max - $snow-tumble-min) * list.nth($f, 11);
-      // Outer to inner: flip axis (the tilt) > flip > slow spin > crystal.
-      $inner: "<g>#{snow-tumble($tumble, list.nth($f, 12))}<g>#{snow-spin($spin * 2, $phase, $dir)}#{$use}</g></g>";
-    } @else {
-      // 0 → 1 (clockwise), 1 → -1 (anticlockwise).
-      $inner: "<g>#{snow-spin($spin, $phase, 1 - 2 * $motion)}#{$use}</g>";
-    }
-    // The tilt is 0–60° (one arm gap); tripled, it is any flip axis.
-    $body: $body + "<g opacity='#{list.nth($f, 5)}' stroke-width='#{$sw}' transform='translate(#{$x} #{$y}) rotate(#{list.nth($f, 4) * 3})'>#{$inner}</g>";
-  }
-  $circles: '';
-  @each $d in $dots {
-    $at: "cx='#{list.nth($d, 1)}' cy='#{list.nth($d, 2)}'";
-    @if list.nth($d, 5) {
-      $circles: $circles + "<circle #{$at} r='#{snow-round(list.nth($d, 3) * $snow-halo-size, 1)}' fill='url(#h)'/>";
-    }
-    $circles: $circles + "<circle #{$at} r='#{list.nth($d, 3)}' fill='url(#d)' opacity='#{list.nth($d, 4)}'/>";
-  }
-  @return snow-svg-uri(
-    "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='#{snow-strip($w)}' height='#{snow-strip($h)}' viewBox='0 0 #{snow-strip($w)} #{snow-strip($h)}'>" +
-    "<defs>#{$defs}</defs>#{$circles}<g fill='none' stroke='#fff' stroke-linecap='round' stroke-linejoin='round'>#{$body}</g></svg>"
-  );
-}
 
-// One tile ($w × $h) of $cols × $rows flakes, one per cell at a random spot.
-// Radius $r-min..$r-max, opacity $a-min..$a-max. $soft is where the solid
-// core ends (0..1 of the radius): lower = more out-of-focus. A random
-// $snow-bright-share of flakes are lifted to full brightness with a halo.
-// A random $flake-share of cells hold a crystal ($f-min..$f-max px across,
-// lines $stroke px wide) instead of a dot.
-@function snow-tile($w, $h, $cols, $rows, $r-min, $r-max, $a-min, $a-max, $soft, $salt,
-                    $flake-share: 0, $f-min: 10px, $f-max: 14px, $stroke: 1.2px) {
-  $dots: ();
-  $flakes: ();
-  $cw: math.div(snow-strip($w), $cols);
-  $ch: math.div(snow-strip($h), $rows);
+  $dots: '';
+  $flakes: '';
+  $cw: math.div($w, $cols);
+  $ch: math.div($h, $rows);
   $i: 0;
   @for $row from 0 to $rows {
     @for $col from 0 to $cols {
       $i: $i + 1;
       $r: $r-min + ($r-max - $r-min) * snow-rand($i, $salt);
-      $a: $a-min + ($a-max - $a-min) * snow-rand($i, $salt + 1);
-      $bright: snow-rand($i, $salt + 4) < $snow-bright-share;
-      @if $bright { $a: 1; }
-      $crystal: snow-rand($i, $salt + 5) < $flake-share;
-      $size: snow-strip($f-min + ($f-max - $f-min) * snow-rand($i, $salt + 6));
-      // Inset by the halo (or half the crystal) so nothing is cut at the seam.
-      $pad: snow-strip($r) * $snow-halo-size;
-      @if $crystal { $pad: math.max($pad, $size * 0.5 + 1); }
-      $x: math.round($col * $cw + $pad + ($cw - 2 * $pad) * snow-rand($i, $salt + 2)) * 1px;
-      $y: math.round($row * $ch + $pad + ($ch - 2 * $pad) * snow-rand($i, $salt + 3)) * 1px;
-      $r: snow-round($r, 1);
-      $a: snow-round($a, 2);
-      @if $crystal {
-        $flakes: list.append($flakes, (
-          snow-strip($x), snow-strip($y), snow-round($size, 1),
-          math.round(snow-rand($i, $salt + 7) * 60),
-          snow-round(math.max($a, 0.7), 2),
-          math.floor(snow-rand($i, $salt + 8) * list.length($snow-arms)) + 1,
-          snow-strip($stroke),
-          // Take turns so every motion shows up; offset by layer.
-          (list.length($flakes) + math.floor(math.div($salt, 6)) + 2) % 3,
-          snow-rand($i, $salt + 9), snow-rand($i, $salt + 10),
-          snow-rand($i, $salt + 11), snow-rand($i, $salt + 12)
-        ), comma);
+      $size: $f-min + ($f-max - $f-min) * snow-rand($i, $salt + 1);
+      // Inset so no flake is cut at the tile's edge.
+      $pad: math.max($r, $size * 0.5) + 1;
+      $x: math.round($col * $cw + $pad + ($cw - 2 * $pad) * snow-rand($i, $salt + 2));
+      $y: math.round($row * $ch + $pad + ($ch - 2 * $pad) * snow-rand($i, $salt + 3));
+      $a: snow-round(0.55 + 0.4 * snow-rand($i, $salt + 4), 2);
+      // Crystals are spread evenly through the cells to hit the share exactly.
+      @if math.floor($i * $crystals) > math.floor(($i - 1) * $crystals) {
+        $s: snow-round(math.div($size, 24), 3);
+        $design: math.floor(snow-rand($i, $salt + 5) * list.length($snow-arms)) + 1;
+        $tilt: math.round(snow-rand($i, $salt + 6) * 60);
+        $flakes: $flakes + "<use xlink:href='#f#{$design}' opacity='#{$a}' stroke-width='#{snow-round(math.div($stroke, $s), 2)}' transform='translate(#{$x} #{$y}) rotate(#{$tilt}) scale(#{$s}) translate(-12 -12)'/>";
       } @else {
-        $dots: list.append($dots, (snow-strip($x), snow-strip($y), snow-strip($r), $a, $bright), comma);
+        $dots: $dots + "<circle cx='#{$x}' cy='#{$y}' r='#{snow-round($r, 1)}' fill='url(#d)' opacity='#{$a}'/>";
       }
     }
   }
-  @return snow-svg($w, $h, $flakes, $dots, $soft);
+  @return snow-svg-uri(
+    "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' width='#{$w}' height='#{$h}' viewBox='0 0 #{$w} #{$h}'><defs>#{$defs}</defs>#{$dots}<g fill='none' stroke='#fff' stroke-linecap='round' stroke-linejoin='round'>#{$flakes}</g></svg>"
+  );
 }
 
-// Per layer:
-//   sel, tile w, tile h, cols, rows, r-min, r-max, a-min, a-max, soft, salt,
-//   fall (one tile), sway (px), sway period, scroll factor (1 = page speed),
-//   twinkle period, crystal share (0..1), crystal size min/max, crystal line width
-$snow-layers: (
-  'far':   ('#root::before', 557px, 613px, 4, 2, 1.4px, 2.4px, 0.3,  0.75, 0.55, 1,  48s, 10px, 8s,    0.45, 6.1s,  0.15, 9px,  12px, 0.8px),
-  'mid':   ('[data-mj="root-layout"]::before', 683px, 709px, 4, 3, 2.3px, 3.6px, 0.4,  0.85, 0.5,  7,  38s, 18px, 10.5s, 0.7,  7.3s,  0.25, 12px, 16px, 1px),
-  'near':  ('[data-mj="root-layout"]::after', 811px, 757px, 4, 2, 3.4px, 5px,   0.45, 0.9,  0.4,  13, 30s, 26px, 12.5s, 0.9,  8.9s,  0.35, 16px, 22px, 1.2px),
-  'front': ('#root::after', 947px, 983px, 2, 2, 5px,   7px,   0.45, 0.85, 0.3,  19, 30s, 34px, 15s,   1.1,  10.7s, 0.4,  22px, 30px, 1.4px),
-);
+// A layer: falls exactly one tile per loop (so there's no jump) while drifting
+// ±$sway px sideways on a sine curve, all in one set of keyframes.
+@mixin snow-layer($name, $w, $h, $sway, $dur, $tile) {
+  content: '';
+  position: fixed;
+  top: -$h * 1px;
+  bottom: 0;
+  left: -$sway * 1px;
+  right: -$sway * 1px;
+  z-index: $snow-z;
+  pointer-events: none;
+  background: $tile 0 0 / #{$w * 1px} #{$h * 1px} repeat;
+  will-change: transform;
+  animation: ap-snow-#{$name} $dur linear infinite;
+}
 
-// The sway is a rotation about a point this far above the layer; a small
-// angle gives an almost purely horizontal drift of ±sway px.
-$snow-sway-origin: 20000px;
-// Scroll range the scroll-linked offset is defined over (longer than any
-// page). Its keyframes repeat every (tile h / factor) px of scrolling.
-$snow-scroll-range: 100000px;
-
-@if $snow-enabled {
-  @each $name, $cfg in $snow-layers {
-    $sel:    list.nth($cfg, 1);
-    $w:      list.nth($cfg, 2);
-    $h:      list.nth($cfg, 3);
-    $sway:   list.nth($cfg, 13);
-    $period: list.nth($cfg, 14);
-    $factor: list.nth($cfg, 15);
-    $glint:  list.nth($cfg, 16);
-    $angle:  math.div(math.round(math.div(math.div($sway, $snow-sway-origin) * 180, math.$pi) * 10000), 10000) * 1deg;
-    $idx:    list.index(map.keys($snow-layers), $name);
-
-    #{$sel} {
-      content: '';
-      position: fixed;
-      // A tile of headroom above (fall) and below (scroll offset), and sway
-      // room on both sides, so the viewport is always fully covered.
-      top: -$h;
-      bottom: -$h;
-      left: -$sway * 2;
-      right: -$sway * 2;
-      z-index: $snow-z;
-      pointer-events: none;
-      background-image: snow-tile(
-        $w, $h,
-        list.nth($cfg, 4), list.nth($cfg, 5),
-        list.nth($cfg, 6), list.nth($cfg, 7),
-        list.nth($cfg, 8), list.nth($cfg, 9),
-        list.nth($cfg, 10), list.nth($cfg, 11),
-        list.nth($cfg, 17), list.nth($cfg, 18),
-        list.nth($cfg, 19), list.nth($cfg, 20)
-      );
-      background-size: $w $h;
-      background-repeat: repeat;
-      transform-origin: 50% (-$snow-sway-origin);
-      will-change: transform, rotate, translate, opacity;
-      animation:
-        ap-snow-fall-#{$name} list.nth($cfg, 12) linear infinite,
-        ap-snow-sway-#{$name} $period ease-in-out infinite alternate,
-        ap-snow-glint $glint ease-in-out infinite alternate;
-      // Start each layer at a different point so they're out of phase.
-      animation-delay: -$idx * 3.7s, -$idx * 2.3s, -$idx * 1.9s;
-    }
-
-    @keyframes ap-snow-fall-#{$name} {
-      from { transform: translate3d(0, 0, 0); }
-      to   { transform: translate3d(0, $h, 0); }
-    }
-
-    @keyframes ap-snow-sway-#{$name} {
-      from { rotate: -$angle; }
-      to   { rotate: $angle; }
-    }
-
-    @supports (animation-timeline: scroll()) {
-      #{$sel} {
-        animation:
-          ap-snow-fall-#{$name} list.nth($cfg, 12) linear infinite,
-          ap-snow-sway-#{$name} $period ease-in-out infinite alternate,
-          ap-snow-glint $glint ease-in-out infinite alternate,
-          ap-snow-scroll-#{$name} linear both;
-        animation-delay: -$idx * 3.7s, -$idx * 2.3s, -$idx * 1.9s, 0s;
-        animation-timeline: auto, auto, auto, scroll(root block);
-        animation-range: normal, normal, normal, 0px $snow-scroll-range;
-        // One iteration = scrolling far enough to move this layer one tile.
-        animation-iteration-count: infinite, infinite, infinite,
-          math.div(math.round(math.div(snow-strip($snow-scroll-range) * $factor, snow-strip($h)) * 1000), 1000);
-      }
-
-      @keyframes ap-snow-scroll-#{$name} {
-        from { translate: 0 0; }
-        to   { translate: 0 (-$h); }
+@mixin snow-keyframes($name, $h, $sway) {
+  @keyframes ap-snow-#{$name} {
+    @for $k from 0 through 12 {
+      #{snow-round(math.div($k, 12) * 100, 2) * 1%} {
+        transform: translate3d(#{snow-round(math.sin(math.div($k, 12) * 360deg) * $sway, 1) * 1px}, #{snow-round(math.div($k, 12) * $h, 1) * 1px}, 0);
       }
     }
   }
+}
 
-  // Twinkle: each layer brightens and fades on an uneven curve. Periods
-  // differ per layer (6.1–10.7s) and run alternate, so the layers drift in
-  // and out of step and the glints never repeat in an obvious rhythm.
-  @keyframes ap-snow-glint {
-    0%   { opacity: 1; }
-    27%  { opacity: 0.75; }
-    46%  { opacity: 0.9; }
-    71%  { opacity: 0.8; }
-    100% { opacity: 1; }
+@include snow-keyframes('main', 560, 14);
+@include snow-keyframes('near', 620, 24);
+
+// Not shown for "reduce motion" users or on printouts.
+@media screen and (prefers-reduced-motion: no-preference) {
+  // About 7 flakes on a phone screen, 32 on a laptop.
+  #root::before {
+    @include snow-layer('main', 960, 560, 14, 32s,
+      snow-tile(960, 560, 4, 3, 2.2, 3.8, 0.5, 12, 18, 1.1, 7));
   }
+}
 
-  // Respect the OS "reduce motion" setting, and keep snow off printouts.
-  @media (prefers-reduced-motion: reduce), print {
-    @each $name, $cfg in $snow-layers {
-      #{list.nth($cfg, 1)} { display: none; }
-    }
+@media screen and (prefers-reduced-motion: no-preference) and (min-width: 1000px) and (hover: hover) and (pointer: fine) {
+  // About 12 larger flakes, closer to the viewer.
+  #root::after {
+    @include snow-layer('near', 1140, 620, 24, 26s,
+      snow-tile(1140, 620, 3, 2, 4, 6, 0.5, 20, 28, 1.3, 19));
   }
 }
